@@ -1,0 +1,374 @@
+local Jobs = setmetatable({}, {__index = function(_, key)
+	return ESX.GetJobs()[key]
+end})
+
+local RegisteredSocieties = {}
+local SocietiesByName = {}
+
+local function getPlayer(source)
+	return (ESX.Player and ESX.Player(source)) or (ESX.GetPlayerFromId and ESX.GetPlayerFromId(source))
+end
+
+local function registerCallback(name, cb)
+	if lib and lib.callback and lib.callback.register then
+		lib.callback.register(name, cb)
+		return
+	end
+
+	if ESX.RegisterServerCallback then
+		ESX.RegisterServerCallback(name, function(source, reply, ...)
+			reply(cb(source, ...))
+		end)
+	else
+		print(('[^3WARNING^7] Unable to register callback ^5%s^7 (no ox_lib or ESX.RegisterServerCallback)'):format(name))
+	end
+end
+
+local function ensureSocietyData(name, data)
+	local label = data.label or name
+	local account = data.account or ('society_' .. name)
+	local datastore = data.datastore or ('society_' .. name)
+	local inventory = data.inventory or ('society_' .. name)
+
+	-- Create backing rows if missing
+	MySQL.update('INSERT IGNORE INTO addon_account (name, label, shared) VALUES (?, ?, ?)', {account, label, 1})
+	MySQL.update('INSERT IGNORE INTO datastore (name, label, shared) VALUES (?, ?, ?)', {datastore, label, 1})
+	MySQL.update('INSERT IGNORE INTO addon_inventory (name, label, shared) VALUES (?, ?, ?)', {inventory, label, 1})
+
+	registerSociety(name, label, account, datastore, inventory, data.data or {})
+end
+
+CreateThread(function()
+	if not Config.AutoSocieties then return end
+	for name, data in pairs(Config.AutoSocieties) do
+		ensureSocietyData(name, data)
+	end
+
+	-- Fallback: register any boss menu entries not already in AutoSocieties
+	if Config.BossMenus then
+		for name, data in pairs(Config.BossMenus) do
+			if not SocietiesByName[name] then
+				ensureSocietyData(name, data)
+			end
+		end
+	end
+end)
+
+function GetSociety(name)
+	return SocietiesByName[name]
+end
+exports("GetSociety", GetSociety)
+
+function registerSociety(name, label, account, datastore, inventory, data)
+	if SocietiesByName[name] then
+		print(('[^3WARNING^7] society already registered, name: ^5%s^7'):format(name))
+		return
+	end
+	local society = {
+		name = name,
+		label = label,
+		account = account,
+		datastore = datastore,
+		inventory = inventory,
+		data = data
+	}
+	SocietiesByName[name] = society
+	table.insert(RegisteredSocieties, society)
+end
+AddEventHandler('esx_society:registerSociety', registerSociety)
+exports("registerSociety", registerSociety)
+
+AddEventHandler('esx_society:getSocieties', function(cb)
+	cb(RegisteredSocieties)
+end)
+
+AddEventHandler('esx_society:getSociety', function(name, cb)
+	cb(GetSociety(name))
+end)
+
+registerCallback('esx_society:getmoney', function(source, name)
+    local society = GetSociety(name)
+    if not society then return 0 end
+
+    local money = 0
+    TriggerEvent('esx_addonaccount:getSharedAccount', society.account, function(account)
+        money = account.money or 0
+    end)
+    return money
+end)
+
+RegisterServerEvent('esx_society:withdrawMoney')
+AddEventHandler('esx_society:withdrawMoney', function(societyName, amount)
+	local source = source
+	local society = GetSociety(societyName)
+	if not society then
+		print(('[^3WARNING^7] Player ^5%s^7 attempted to withdraw from non-existing society - ^5%s^7!'):format(source, societyName))
+		return
+	end
+	local xPlayer = getPlayer(source)
+	if not xPlayer then return end
+
+	amount = ESX.Math.Round(tonumber(amount))
+	if xPlayer.getJob().name ~= society.name then
+		return print(('[^3WARNING^7] Player ^5%s^7 attempted to withdraw from society - ^5%s^7!'):format(source, society.name))
+	end
+	TriggerEvent('esx_addonaccount:getSharedAccount', society.account, function(account)
+		if amount > 0 and account.money >= amount then
+			account.removeMoney(amount)
+			xPlayer.addMoney(amount, TranslateCap('money_add_reason'))
+			Config.Notify('have_withdrawn', source, ESX.Math.GroupDigits(amount))
+		end
+	end)
+end)
+
+RegisterServerEvent('esx_society:depositMoney')
+AddEventHandler('esx_society:depositMoney', function(societyName, amount)
+	local source = source
+	local xPlayer = getPlayer(source)
+	local society = GetSociety(societyName)
+	if not xPlayer or not society then
+		print(('[^3WARNING^7] Player ^5%s^7 attempted to deposit to non-existing society - ^5%s^7!'):format(source, societyName))
+		return
+	end
+	amount = ESX.Math.Round(tonumber(amount))
+	if xPlayer.getJob().name ~= society.name then
+		return print(('[^3WARNING^7] Player ^5%s^7 attempted to deposit to society - ^5%s^7!'):format(source, society.name))
+	end
+	if amount > 0 and xPlayer.getMoney() >= amount then
+		TriggerEvent('esx_addonaccount:getSharedAccount', society.account, function(account)
+			xPlayer.removeMoney(amount, TranslateCap('money_remove_reason'))
+			Config.Notify('have_deposited', source, ESX.Math.GroupDigits(amount))
+			account.addMoney(amount)
+		end)
+	end
+end)
+
+RegisterServerEvent('esx_society:putVehicleInGarage')
+AddEventHandler('esx_society:putVehicleInGarage', function(societyName, vehicle)
+	local source = source
+	local society = GetSociety(societyName)
+	if not society then
+		print(('[^3WARNING^7] Player ^5%s^7 attempted to put vehicle in non-existing society garage - ^5%s^7!'):format(source, societyName))
+		return
+	end
+	TriggerEvent('esx_datastore:getSharedDataStore', society.datastore, function(store)
+		local garage = store.get('garage') or {}
+		table.insert(garage, vehicle)
+		store.set('garage', garage)
+	end)
+end)
+
+RegisterServerEvent('esx_society:removeVehicleFromGarage')
+AddEventHandler('esx_society:removeVehicleFromGarage', function(societyName, vehicle)
+	local source = source
+	local society = GetSociety(societyName)
+	if not society then
+		print(('[^3WARNING^7] Player ^5%s^7 attempted to remove vehicle from non-existing society garage - ^5%s^7!'):format(source, societyName))
+		return
+	end
+	TriggerEvent('esx_datastore:getSharedDataStore', society.datastore, function(store)
+		local garage = store.get('garage') or {}
+		for i=1, #garage, 1 do
+			if garage[i].plate == vehicle.plate then
+				table.remove(garage, i)
+				break
+			end
+		end
+		store.set('garage', garage)
+	end)
+end)
+
+registerCallback('esx_society:getEmployees', function(source, society)
+    local employees = {}
+    local onlinePlayers = ESX.GetExtendedPlayers and ESX.GetExtendedPlayers('job', society) or {}
+    for _, xPlayer in pairs(onlinePlayers) do
+        employees[#employees+1] = {
+            identifier = xPlayer.getIdentifier(),
+            name = ("%s %s"):format(xPlayer.get('firstName') or '', xPlayer.get('lastName') or ''),
+            label = Jobs[society].label,
+            grade = xPlayer.getJob().grade,
+            grade_name = xPlayer.getJob().name,
+            grade_label = xPlayer.getJob().grade_label,
+            online = true
+        }
+    end
+    local response = MySQL.query.await('SELECT * FROM `users` WHERE `job` = ?', {society})
+    for i = 1, #response do
+        local row = response[i]
+        local alreadyAdded = false
+        for _, emp in ipairs(employees) do
+            if emp.identifier == row.identifier then
+                alreadyAdded = true
+                break
+            end
+        end
+        if not alreadyAdded then
+            employees[#employees+1] = {
+                identifier = row.identifier,
+                name = (row.firstname or '') .. ' ' .. (row.lastname or ''),
+                label = Jobs[society].label,
+                grade = row.job_grade,
+                grade_name = Jobs[society].grades[tostring(row.job_grade)].name,
+                grade_label = Jobs[society].grades[tostring(row.job_grade)].label,
+                online = false
+            }
+        end
+    end
+    return employees
+end)
+
+
+registerCallback('esx_society:getJob', function(source, society)
+	if not Jobs[society] then
+		return false
+	end
+	local job = json.decode(json.encode(Jobs[society]))
+	local grades = {}
+	for k,v in pairs(job.grades) do
+		table.insert(grades, v)
+	end
+	table.sort(grades, function(a, b)
+		return a.grade < b.grade
+	end)
+	job.grades = grades
+	return job
+end)
+
+registerCallback('esx_society:setJob', function(source, identifier, job, grade, actionType)
+    local xPlayer = getPlayer(source)
+    if not xPlayer then return false end
+
+    local playerJob = xPlayer.getJob()
+    local isBoss = Config.BossGrades[playerJob.grade_name]
+    if not isBoss then
+        print(('[^3WARNING^7] Player ^5%s^7 attempted to setJob for identifier ^5%s^7!'):format(source, identifier))
+        return false
+    end
+
+    local xTarget = (ESX.GetPlayerFromIdentifier and ESX.GetPlayerFromIdentifier(identifier))
+        or (ESX.GetPlayerFromId and ESX.GetPlayerFromId(identifier))
+        or (ESX.Player and ESX.Player(identifier))
+
+    if not xTarget then
+        MySQL.update('UPDATE users SET job = ?, job_grade = ? WHERE identifier = ?', {job, grade, identifier})
+        return true
+    end
+
+    local namexTarget = xTarget.getName()
+    if actionType == 'promote' and grade >= playerJob.grade then
+        return false
+    elseif actionType == 'demote' and grade < 0 then
+        return false
+    end
+
+    xTarget.setJob(job, grade)
+	local jobxTarget = xTarget.getJob()
+    if actionType == 'hire' then
+        Config.Notify('you_have_been_hired', xTarget.src, job)
+        Config.Notify('you_have_hired', source, namexTarget)
+    elseif actionType == 'promote' then
+        Config.Notify('you_have_been_promoted', xTarget.src)
+        Config.Notify('you_have_promoted', source, namexTarget, jobxTarget.grade_label)
+    elseif actionType == 'demote' then
+        Config.Notify('you_have_been_demoted', xTarget.src)
+        Config.Notify('you_have_demoted', source, namexTarget, jobxTarget.grade_label)
+    elseif actionType == 'fire' then
+        Config.Notify('you_have_been_fired', xTarget.src, playerJob.label)
+        Config.Notify('you_have_fired', source, namexTarget)
+    end
+    return true
+end)
+
+registerCallback('esx_society:setJobSalary', function(source, job, grade, salary, gradeLabel)
+	local xPlayer = getPlayer(source)
+	if not xPlayer or xPlayer.getJob().name ~= job or not Config.BossGrades[xPlayer.getJob().grade_name] then
+		print(('[^3WARNING^7] Player ^5%s^7 attempted to setJobSalary for ^5%s^7!'):format(source, job))
+		return false
+	end
+
+	if salary > Config.MaxSalary then
+		print(('[^3WARNING^7] Player ^5%s^7 attempted to setJobSalary over the config limit for ^5%s^7!'):format(source, job))
+		return false
+	end
+
+	MySQL.update('UPDATE job_grades SET salary = ? WHERE job_name = ? AND grade = ?', {salary, job, grade},
+		function(rowsChanged)
+			Jobs[job].grades[tostring(grade)].salary = salary
+			ESX.RefreshJobs()
+			Wait(1)
+			local xPlayers = ESX.GetExtendedPlayers('job', job)
+			for _, xTarget in pairs(xPlayers) do
+				if xTarget.job.grade == grade then
+					xTarget.setJob(job, grade)
+				end
+			end
+			Config.Notify('salary_change', source, salary, gradeLabel)
+			return true
+		end)
+	return true
+end)
+
+registerCallback('esx_society:setJobLabel', function(source, job, grade, label)
+	local xPlayer = getPlayer(source)
+	if not xPlayer then return false end
+
+	local playerJob = xPlayer.getJob()
+    if playerJob.name == job and Config.BossGrades[playerJob.grade_name] then
+        MySQL.update('UPDATE job_grades SET label = ? WHERE job_name = ? AND grade = ?', {label, job, grade},
+        function(rowsChanged)
+            Jobs[job].grades[tostring(grade)].label = label
+            ESX.RefreshJobs()
+            Wait(1)
+            local xPlayers = ESX.GetExtendedPlayers('job', job)
+            for _, xTarget in pairs(xPlayers) do
+                if xTarget.job.grade == grade then
+                    xTarget.setJob(job, grade)
+                end
+            end
+			Config.Notify('grade_change', source, label)
+			return true
+        end)
+    else
+        print(('[^3WARNING^7] Player ^5%s^7 attempted to setJobLabel for ^5%s^7!'):format(source, job))
+		return false
+    end
+end)
+
+registerCallback('esx_society:getOnlinePlayers', function(source)
+	local onlinePlayers = {}
+	local xPlayers = (ESX.GetExtendedPlayers and ESX.GetExtendedPlayers()) or (ESX.ExtendedPlayers and ESX.ExtendedPlayers()) or {}
+	for _, xPlayer in pairs(xPlayers) do
+		onlinePlayers[#onlinePlayers+1] = {
+			source = xPlayer.src,
+			identifier = xPlayer.getIdentifier(),
+			name = xPlayer.getName(),
+			job = xPlayer.getJob().name
+		}
+	end
+	return onlinePlayers
+end)
+
+ESX.RegisterServerCallback('esx_society:getVehiclesInGarage', function(source, cb, societyName)
+	local society = GetSociety(societyName)
+	if not society then
+		print(('[^3WARNING^7] Attempting To get a non-existing society - %s!'):format(societyName))
+		return
+	end
+	TriggerEvent('esx_datastore:getSharedDataStore', society.datastore, function(store)
+		local garage = store.get('garage') or {}
+		cb(garage)
+	end)
+end)
+
+registerCallback('esx_society:isBoss', function(source, job)
+	return isPlayerBoss(source, job)
+end)
+
+function isPlayerBoss(playerId, job)
+	local xPlayer = getPlayer(playerId)
+	if not xPlayer then return false end
+	local playerJob = xPlayer.getJob()
+	if playerJob.name == job and Config.BossGrades[playerJob.grade_name] then
+		return true
+	end
+end
